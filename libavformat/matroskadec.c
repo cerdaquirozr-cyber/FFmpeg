@@ -34,6 +34,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 
+#include "libavutil/attributes.h"
 #include "libavutil/avstring.h"
 #include "libavutil/base64.h"
 #include "libavutil/bprint.h"
@@ -56,7 +57,8 @@
 #include "libavcodec/flac.h"
 #include "libavcodec/itut35.h"
 #include "libavcodec/mpeg4audio.h"
-#include "libavcodec/packet_internal.h"
+#include "libavcodec/opus/parse.h"
+#include "packet_internal.h"
 
 #include "avformat.h"
 #include "avio_internal.h"
@@ -65,7 +67,7 @@
 #include "internal.h"
 #include "isom.h"
 #include "matroska.h"
-#include "oggdec.h"
+#include "libavformat/vorbis/comment.h"
 /* For ff_codec_get_id(). */
 #include "riff.h"
 #include "rmsipr.h"
@@ -289,6 +291,23 @@ typedef struct MatroskaTrack {
     AVStream *stream;
     int64_t end_timecode;
     int ms_compat;
+    /**
+     * best_fit_ts: the timestamps are in samples, rebuilt from the
+     * packet lengths, and the container's clock only places the first
+     * packet and the ones after a gap.
+     */
+    int exact_audio;
+    AVRational tick_tb;      ///< the container's clock for this track
+    /// samples per packet when fixed, 0 to read each packet
+    int packet_samples;
+    /// the rounding of the container's clock, in samples
+    int64_t ts_tolerance;
+    int64_t next_pts;        ///< where the next packet continues the last one
+    /// the timestamp of the first packet, in samples
+    int64_t grid_origin;
+    int grid_step;           ///< the length of the last packet
+    /// the packet lengths vary, so no grid places a packet after a seek
+    int grid_varies;
     int needs_decoding;
     uint64_t max_block_additional_id;
     EbmlList block_addition_mappings;
@@ -421,6 +440,7 @@ typedef struct MatroskaDemuxContext {
     /* What to skip before effectively reading a packet. */
     int skip_to_keyframe;
     uint64_t skip_to_timecode;
+    AVRational skip_to_tb;   ///< time base of skip_to_timecode
 
     /* File has a CUES element, but we defer parsing until it is needed. */
     int cues_parsing_deferred;
@@ -432,6 +452,8 @@ typedef struct MatroskaDemuxContext {
     MatroskaCluster current_cluster;
 
     int is_webm;
+    /// fit timestamps to the units of each stream, where the clock is coarser
+    int best_fit_ts;
 
     /* WebM DASH Manifest live flag */
     int is_live;
@@ -1280,8 +1302,8 @@ static int ebml_parse(MatroskaDemuxContext *matroska,
     MatroskaLevel *level = matroska->num_levels ? &matroska->levels[matroska->num_levels - 1] : NULL;
 
     if (!matroska->current_id) {
-        uint64_t id;
-        res = ebml_read_num(matroska, pb, 4, &id, 0);
+        uint64_t id64;
+        res = ebml_read_num(matroska, pb, 4, &id64, 0);
         if (res < 0) {
             if (pb->eof_reached && res == AVERROR_EOF) {
                 if (matroska->is_live)
@@ -1300,7 +1322,7 @@ static int ebml_parse(MatroskaDemuxContext *matroska,
             }
             return res;
         }
-        matroska->current_id = id | 1 << 7 * res;
+        matroska->current_id = id64 | 1 << 7 * res;
         pos_alt = pos + res;
     } else {
         pos_alt = pos;
@@ -1338,6 +1360,13 @@ static int ebml_parse(MatroskaDemuxContext *matroska,
 
             if ((unsigned)list->nb_elem + 1 >= UINT_MAX / syntax->list_elem_size)
                 return AVERROR(ENOMEM);
+            if (syntax->id == MATROSKA_ID_TRACKENTRY &&
+                list->nb_elem >= matroska->ctx->max_streams) {
+                av_log(matroska->ctx, AV_LOG_ERROR,
+                       "Number of tracks exceeds max_streams (%d)\n",
+                       matroska->ctx->max_streams);
+                return AVERROR(EINVAL);
+            }
             newelem = av_fast_realloc(list->elem,
                                       &list->alloc_elem_size,
                                       (list->nb_elem + 1) * syntax->list_elem_size);
@@ -1602,6 +1631,7 @@ static void ebml_free(EbmlSyntax *syntax, void *data)
                 list->alloc_elem_size = 0;
             } else
                 ebml_free(syntax[i].def.n, data_off);
+            break;
         default:
             break;
         }
@@ -2010,11 +2040,17 @@ static void matroska_add_index_entries(MatroskaDemuxContext *matroska)
         for (j = 0; j < pos_list->nb_elem; j++) {
             MatroskaTrack *track = matroska_find_track_by_num(matroska,
                                                               pos[j].track);
-            if (track && track->stream)
+            if (track && track->stream) {
+                int64_t ts = index[i].time / index_scale;
+                // A cue holds a rounded block timestamp, before the codec
+                // delay; the skip after a seek absorbs the rounding.
+                if (track->exact_audio)
+                    ts = av_rescale_q(ts, track->tick_tb,
+                                      track->stream->time_base);
                 av_add_index_entry(track->stream,
                                    pos[j].pos + matroska->segment_start,
-                                   index[i].time / index_scale, 0, 0,
-                                   AVINDEX_KEYFRAME);
+                                   ts, 0, 0, AVINDEX_KEYFRAME);
+            }
         }
     }
 }
@@ -2174,7 +2210,7 @@ static int matroska_parse_flac(AVFormatContext *s,
             AVDictionary *dict = NULL;
             AVDictionaryEntry *chmask;
 
-            ff_vorbis_comment(s, &dict, p, block_size, 0);
+            ff_vorbis_comment_read(s, &dict, p, block_size, 0);
             chmask = av_dict_get(dict, "WAVEFORMATEXTENSIBLE_CHANNEL_MASK", NULL, 0);
             if (chmask) {
                 uint64_t mask = strtol(chmask->value, NULL, 0);
@@ -2501,11 +2537,48 @@ static int mkv_parse_dvcc_dvvc(AVFormatContext *s, AVStream *st, const MatroskaT
     return ff_isom_parse_dvcc_dvvc(s, st, bin->data, bin->size);
 }
 
+static int mkv_parse_hvce(AVFormatContext *s, AVStream *st, EbmlBin *bin)
+{
+    AVPacketSideData *sd;
+
+    if (bin->size < 23) {
+        av_log(s, AV_LOG_ERROR, "Invalid hvcE size %d\n", bin->size);
+        return AVERROR_INVALIDDATA;
+    }
+
+    sd = av_packet_side_data_new(&st->codecpar->coded_side_data,
+                                 &st->codecpar->nb_coded_side_data,
+                                 AV_PKT_DATA_HEVC_CONF,
+                                 bin->size, 0);
+    if (!sd)
+        return AVERROR(ENOMEM);
+
+    memcpy(sd->data, bin->data, bin->size);
+    return 0;
+}
+
 static int mkv_parse_block_addition_mappings(AVFormatContext *s, AVStream *st, MatroskaTrack *track)
 {
     const EbmlList *mappings_list = &track->block_addition_mappings;
     MatroskaBlockAdditionMapping *mappings = mappings_list->elem;
+    int nb_itutt35 = 0;
     int ret;
+
+    for (int i = 0; i < mappings_list->nb_elem; i++) {
+        MatroskaBlockAdditionMapping *mapping = &mappings[i];
+
+        switch (mapping->type) {
+        case MATROSKA_BLOCK_ADD_ID_TYPE_ITU_T_T35:
+            if (nb_itutt35 && mapping->extradata.size < 4) {
+                av_log(s, AV_LOG_ERROR, "One or more maps for BlockAddIDType 4 lack extradata\n");
+                return AVERROR_INVALIDDATA;
+            }
+            nb_itutt35++;
+            break;
+        default:
+            break;
+        }
+    }
 
     for (int i = 0; i < mappings_list->nb_elem; i++) {
         MatroskaBlockAdditionMapping *mapping = &mappings[i];
@@ -2517,9 +2590,8 @@ static int mkv_parse_block_addition_mappings(AVFormatContext *s, AVStream *st, M
                    "Explicit block Addition Mapping type \"Use BlockAddIDValue\", value %"PRIu64","
                    " name \"%s\" found.\n", mapping->value, mapping->name ? mapping->name : "");
             type = MATROSKA_BLOCK_ADD_ID_TYPE_OPAQUE;
-            // fall-through
+            av_fallthrough;
         case MATROSKA_BLOCK_ADD_ID_TYPE_OPAQUE:
-        case MATROSKA_BLOCK_ADD_ID_TYPE_ITU_T_T35:
             if (mapping->value != type) {
                 int strict = s->strict_std_compliance >= FF_COMPLIANCE_STRICT;
                 av_log(s, strict ? AV_LOG_ERROR : AV_LOG_WARNING,
@@ -2533,6 +2605,11 @@ static int mkv_parse_block_addition_mappings(AVFormatContext *s, AVStream *st, M
         case MATROSKA_BLOCK_ADD_ID_TYPE_DVCC:
         case MATROSKA_BLOCK_ADD_ID_TYPE_DVVC:
             if ((ret = mkv_parse_dvcc_dvvc(s, st, track, &mapping->extradata)) < 0)
+                return ret;
+
+            break;
+        case MATROSKA_BLOCK_ADD_ID_TYPE_HVCE:
+            if ((ret = mkv_parse_hvce(s, st, &mapping->extradata)) < 0)
                 return ret;
 
             break;
@@ -2783,6 +2860,10 @@ static int mka_parse_audio_codec(MatroskaTrack *track, AVCodecParameters *par,
             par->block_align  = track->audio.sub_packet_size;
             *extradata_offset = 78;
         }
+        if (par->block_align <= 0 ||
+            track->audio.sub_packet_h * (unsigned)track->audio.frame_size > INT_MAX ||
+            track->audio.frame_size * track->audio.sub_packet_h < par->block_align)
+            return AVERROR_INVALIDDATA;
         track->audio.buf = av_malloc_array(track->audio.sub_packet_h,
                                             track->audio.frame_size);
         if (!track->audio.buf)
@@ -2858,8 +2939,8 @@ static int mka_parse_audio(MatroskaTrack *track, AVStream *st,
     if (track->codec_delay > 0) {
         par->initial_padding = av_rescale_q(track->codec_delay,
                                             (AVRational){1, 1000000000},
-                                            (AVRational){1, par->codec_id == AV_CODEC_ID_OPUS ?
-                                                            48000 : par->sample_rate});
+                                            (AVRational){1, par->sample_rate});
+        sti->skip_samples = par->initial_padding;
     }
     if (track->seek_preroll > 0) {
         par->seek_preroll = av_rescale_q(track->seek_preroll,
@@ -3045,7 +3126,7 @@ static int mkv_parse_video(MatroskaTrack *track, AVStream *st,
     if (track->video.stereo_mode < MATROSKA_VIDEO_STEREOMODE_TYPE_NB &&
         track->video.stereo_mode != MATROSKA_VIDEO_STEREOMODE_TYPE_ANAGLYPH_CYAN_RED &&
         track->video.stereo_mode != MATROSKA_VIDEO_STEREOMODE_TYPE_ANAGLYPH_GREEN_MAG) {
-        int ret = mkv_stereo3d_conv(st, track->video.stereo_mode);
+        ret = mkv_stereo3d_conv(st, track->video.stereo_mode);
         if (ret < 0)
             return ret;
     }
@@ -3110,6 +3191,116 @@ static int mkv_parse_subtitle_codec(MatroskaTrack *track, AVStream *st,
     }
 
     return 0;
+}
+
+static int mkv_trust_default_duration(const MatroskaTrack *track,
+                                      const AVCodecParameters *par)
+{
+    if (!track->default_duration)
+        return 0;
+    // If this is needed for more codecs, then add them here
+    if (track->audio.samplerate == 8000 && par->codec_id == AV_CODEC_ID_AC3 &&
+        (track->audio.samplerate != par->sample_rate || !par->frame_size))
+        return 0;
+    return 1;
+}
+
+/**
+ * Rebuild the timestamps of an audio track in samples, from the packet
+ * lengths, when the container's clock is coarser than a sample. The
+ * packet length comes from the codec where it is known from the packet or
+ * the stream, or from the track's default duration, which is in
+ * nanoseconds.
+ */
+static void mka_setup_exact_timestamps(MatroskaTrack *track, AVStream *st,
+                                       MatroskaDemuxContext *matroska)
+{
+    AVCodecParameters *par = st->codecpar;
+    int rate = par->codec_id == AV_CODEC_ID_OPUS ? OPUS_TIMESTAMP_RATE
+                                                 : par->sample_rate;
+    const char *reason;
+    int samples = 0;
+
+    if (track->ms_compat || track->audio.buf) {
+        reason = "packets stored in a compatibility or interleaved mode";
+        goto keep_clock;
+    }
+    // A full parser re-times the packets it splits or merges.
+    if (ffstream(st)->need_parsing == AVSTREAM_PARSE_FULL ||
+        ffstream(st)->need_parsing == AVSTREAM_PARSE_FULL_RAW) {
+        reason = "packets re-timed by a parser";
+        goto keep_clock;
+    }
+    if (rate <= 0) {
+        reason = "sample rate unknown";
+        goto keep_clock;
+    }
+    if (av_cmp_q(st->time_base, (AVRational){ 1, rate }) <= 0) {
+        av_log(matroska->ctx, AV_LOG_DEBUG,
+               "Track %"PRIu64": the clock of the file resolves each sample\n",
+               track->num);
+        return;
+    }
+    switch (par->codec_id) {
+    case AV_CODEC_ID_OPUS:
+        break;
+    // The packets mix block sizes, so no grid places a packet after a seek.
+    case AV_CODEC_ID_VORBIS:
+        reason = "packet lengths vary";
+        goto keep_clock;
+    case AV_CODEC_ID_AAC: {
+        MPEG4AudioConfig cfg = { 0 };
+        int frame_length, frame_rate;
+
+        if (avpriv_mpeg4audio_get_config2(&cfg, par->extradata,
+                                          par->extradata_size, 1,
+                                          matroska->ctx) < 0 ||
+            cfg.sample_rate <= 0) {
+            reason = "invalid AudioSpecificConfig";
+            goto keep_clock;
+        }
+        // A frame holds its samples at the core rate, whatever the SBR
+        // signalling, except low-delay SBR, whose frame length counts
+        // output samples.
+        frame_length = cfg.frame_length;
+        frame_rate   = cfg.sample_rate;
+        if (cfg.object_type == AOT_ER_AAC_ELD && cfg.sbr == 1)
+            frame_rate = cfg.ext_sample_rate;
+        if (frame_length <= 0 ||
+            (int64_t)frame_length * rate % frame_rate) {
+            reason = "frame length unknown";
+            goto keep_clock;
+        }
+        samples = (int64_t)frame_length * rate / frame_rate;
+        break;
+    }
+    default:
+        if (mkv_trust_default_duration(track, par))
+            samples = av_rescale_rnd(track->default_duration, rate,
+                                     1000000000, AV_ROUND_NEAR_INF);
+        if (samples <= 0) {
+            reason = "packet lengths unknown";
+            goto keep_clock;
+        }
+    }
+    track->exact_audio    = 1;
+    track->packet_samples = samples;
+    track->tick_tb        = st->time_base;
+    track->next_pts       = AV_NOPTS_VALUE;
+    track->grid_origin    = AV_NOPTS_VALUE;
+    track->ts_tolerance   = av_rescale_q_rnd(1, track->tick_tb,
+                                             (AVRational){ 1, rate },
+                                             AV_ROUND_UP);
+    track->codec_delay_in_track_tb = av_rescale_q(track->codec_delay,
+                                                  (AVRational){ 1, 1000000000 },
+                                                  (AVRational){ 1, rate });
+    avpriv_set_pts_info(st, 64, 1, rate);
+    return;
+
+keep_clock:
+    av_log(matroska->ctx, AV_LOG_VERBOSE,
+           "Track %"PRIu64" (%s): %s, keeping the clock of the file\n",
+           track->num, avcodec_get_name(par->codec_id), reason);
 }
 
 static int matroska_parse_tracks(AVFormatContext *s)
@@ -3301,10 +3492,83 @@ static int matroska_parse_tracks(AVFormatContext *s)
             memcpy(par->extradata, src, extra_size);
         }
 
+        if (type == MATROSKA_TRACK_TYPE_AUDIO &&
+            matroska->best_fit_ts)
+            mka_setup_exact_timestamps(track, st, matroska);
+
         ret = mkv_parse_block_addition_mappings(s, st, track);
         if (ret < 0)
             return ret;
     }
+
+    return 0;
+}
+
+static int matroska_parse_dovi_streams(AVFormatContext *s)
+{
+    AVStream *bl_st = NULL, *el_st = NULL;
+    AVStreamGroup *stg;
+    int err;
+
+    /* Matroska has no explicit cross-track Dolby Vision reference, so the
+     * pairing is recovered from the dvcC/dvvC config records. Find a single
+     * HEVC track whose record declares a profile 7 enhancement layer
+     * (el_present_flag=1) and a single sibling HEVC BL candidate. If either
+     * side is ambiguous, leave the streams ungrouped. */
+    if (s->nb_streams <= 1)
+        return 0;
+
+    for (int i = 0; i < s->nb_streams; i++) {
+        AVStream *st = s->streams[i];
+        const AVPacketSideData *sd;
+        const AVDOVIDecoderConfigurationRecord *dovi;
+
+        if (st->codecpar->codec_id != AV_CODEC_ID_HEVC)
+            continue;
+
+        sd = av_packet_side_data_get(st->codecpar->coded_side_data,
+                                     st->codecpar->nb_coded_side_data,
+                                     AV_PKT_DATA_DOVI_CONF);
+        if (sd) {
+            dovi = (const AVDOVIDecoderConfigurationRecord *)sd->data;
+            if (dovi->dv_profile == 7 && dovi->el_present_flag) {
+                /* bl_present_flag is not checked, because the files in the
+                 * wild set it to 1 for EL stream, while the expectation, based
+                 * on Dolby spec for MPEG-TS would be that it's set to 0.
+                 * Ignore this, if we have EL track and single other video track
+                 * it's safe to assume it's BL. */
+                if (el_st)
+                    return 0;
+                el_st = st;
+                continue;
+            }
+        }
+
+        if (bl_st)
+            return 0;
+        bl_st = st;
+    }
+
+    if (!el_st || !bl_st)
+        return 0;
+
+    stg = avformat_stream_group_create(s, AV_STREAM_GROUP_PARAMS_DOLBY_VISION, NULL);
+    if (!stg)
+        return AVERROR(ENOMEM);
+
+    stg->id = el_st->id;
+
+    err = avformat_stream_group_add_stream(stg, bl_st);
+    if (err < 0)
+        return err;
+
+    err = avformat_stream_group_add_stream(stg, el_st);
+    if (err < 0)
+        return err;
+
+    stg->params.layered_video->el_index = stg->nb_entries - 1;
+    stg->params.layered_video->width = bl_st->codecpar->width;
+    stg->params.layered_video->height = bl_st->codecpar->height;
 
     return 0;
 }
@@ -3382,7 +3646,8 @@ static int matroska_read_header(AVFormatContext *s)
 
     if (!matroska->time_scale)
         matroska->time_scale = 1000000;
-    if (isnan(matroska->duration))
+    if (isnan(matroska->duration) || matroska->duration < 0 ||
+        matroska->duration >= (double)INT64_MAX / matroska->time_scale)
         matroska->duration = 0;
     if (matroska->duration)
         matroska->ctx->duration = matroska->duration * matroska->time_scale *
@@ -3458,6 +3723,10 @@ static int matroska_read_header(AVFormatContext *s)
 
     matroska_convert_tags(s);
 
+    res = matroska_parse_dovi_streams(s);
+    if (res < 0)
+        return res;
+
     return 0;
 }
 
@@ -3472,7 +3741,7 @@ static int matroska_deliver_packet(MatroskaDemuxContext *matroska,
         MatroskaTrack *tracks = matroska->tracks.elem;
         MatroskaTrack *track;
 
-        avpriv_packet_list_get(&matroska->queue, pkt);
+        ff_packet_list_get(&matroska->queue, pkt);
         track = &tracks[pkt->stream_index];
         if (track->has_palette) {
             uint8_t *pal = av_packet_new_side_data(pkt, AV_PKT_DATA_PALETTE, AVPALETTE_SIZE);
@@ -3494,7 +3763,7 @@ static int matroska_deliver_packet(MatroskaDemuxContext *matroska,
  */
 static void matroska_clear_queue(MatroskaDemuxContext *matroska)
 {
-    avpriv_packet_list_free(&matroska->queue);
+    ff_packet_list_free(&matroska->queue);
 }
 
 static int matroska_parse_laces(MatroskaDemuxContext *matroska, uint8_t **buf,
@@ -3660,7 +3929,7 @@ static int matroska_parse_rm_audio(MatroskaDemuxContext *matroska,
         track->audio.buf_timecode = AV_NOPTS_VALUE;
         pkt->pos                  = pos;
         pkt->stream_index         = st->index;
-        ret = avpriv_packet_list_put(&matroska->queue, pkt, NULL, 0);
+        ret = ff_packet_list_put(&matroska->queue, pkt, NULL, 0);
         if (ret < 0) {
             av_packet_unref(pkt);
             return AVERROR(ENOMEM);
@@ -3879,7 +4148,7 @@ static int matroska_parse_webvtt(MatroskaDemuxContext *matroska,
     pkt->duration = duration;
     pkt->pos = pos;
 
-    err = avpriv_packet_list_put(&matroska->queue, pkt, NULL, 0);
+    err = ff_packet_list_put(&matroska->queue, pkt, NULL, 0);
     if (err < 0) {
         av_packet_unref(pkt);
         return AVERROR(ENOMEM);
@@ -3937,43 +4206,102 @@ static int matroska_parse_block_additional(MatroskaDemuxContext *matroska,
 
         /* ITU-T T.35 metadata */
         country_code  = bytestream2_get_byteu(&bc);
-        provider_code = bytestream2_get_be16u(&bc);
+        switch (country_code) {
+        case ITU_T_T35_COUNTRY_CODE_US:
+            provider_code = bytestream2_get_be16u(&bc);
 
-        if (country_code != ITU_T_T35_COUNTRY_CODE_US ||
-            provider_code != ITU_T_T35_PROVIDER_CODE_SAMSUNG)
-            break; // ignore
+            switch (provider_code) {
+            case ITU_T_T35_PROVIDER_CODE_SAMSUNG: {
+                provider_oriented_code = bytestream2_get_be16u(&bc);
+                application_identifier = bytestream2_get_byteu(&bc);
 
-        provider_oriented_code = bytestream2_get_be16u(&bc);
-        application_identifier = bytestream2_get_byteu(&bc);
+                if (provider_oriented_code != 1 || application_identifier != 4)
+                    break; // ignore
 
-        if (provider_oriented_code != 1 || application_identifier != 4)
-            break; // ignore
+                hdrplus = av_dynamic_hdr_plus_alloc(&hdrplus_size);
+                if (!hdrplus)
+                    return AVERROR(ENOMEM);
 
-        hdrplus = av_dynamic_hdr_plus_alloc(&hdrplus_size);
-        if (!hdrplus)
-            return AVERROR(ENOMEM);
+                if ((res = av_dynamic_hdr_plus_from_t35(hdrplus, bc.buffer,
+                                                        bytestream2_get_bytes_left(&bc))) < 0 ||
+                    (res = av_packet_add_side_data(pkt, AV_PKT_DATA_DYNAMIC_HDR10_PLUS,
+                                                   (uint8_t *)hdrplus, hdrplus_size)) < 0) {
+                    av_free(hdrplus);
+                    return res;
+                }
 
-        if ((res = av_dynamic_hdr_plus_from_t35(hdrplus, bc.buffer,
-                                                bytestream2_get_bytes_left(&bc))) < 0 ||
-            (res = av_packet_add_side_data(pkt, AV_PKT_DATA_DYNAMIC_HDR10_PLUS,
-                                           (uint8_t *)hdrplus, hdrplus_size)) < 0) {
-            av_free(hdrplus);
-            return res;
+                break;
+            }
+            case ITU_T_T35_PROVIDER_CODE_SMPTE: {
+                AVDynamicHDRSmpte2094App5 *hdr_smpte_2094_app5;
+                size_t hdr_smpte_2094_app5_size;
+
+                provider_oriented_code = bytestream2_get_be16u(&bc);
+                if (provider_oriented_code != 1)
+                    break; // ignore
+
+                hdr_smpte_2094_app5 = av_dynamic_hdr_smpte2094_app5_alloc(&hdr_smpte_2094_app5_size);
+                if (!hdr_smpte_2094_app5)
+                    return AVERROR(ENOMEM);
+
+                if ((res = av_dynamic_hdr_smpte2094_app5_from_t35(hdr_smpte_2094_app5,
+                                                                  bc.buffer,
+                                                                  bytestream2_get_bytes_left(&bc))) < 0 ||
+                    (res = av_packet_add_side_data(pkt,
+                                                   AV_PKT_DATA_DYNAMIC_HDR_SMPTE_2094_APP5,
+                                                   (uint8_t *)hdr_smpte_2094_app5,
+                                                   hdr_smpte_2094_app5_size)) < 0) {
+                    av_free(hdr_smpte_2094_app5);
+                    return res;
+                }
+
+                break;
+            }
+            default:
+                break;
+            }
+            break;
+        case ITU_T_T35_COUNTRY_CODE_UK:
+            bytestream2_skipu(&bc, 1); // t35_uk_country_code_second_octet
+            if (bytestream2_get_bytes_left(&bc) < 2)
+                return AVERROR_INVALIDDATA;
+
+            provider_code = bytestream2_get_be16u(&bc);
+
+            switch (provider_code) {
+            case ITU_T_T35_PROVIDER_CODE_VNOVA: {
+                uint8_t *data;
+                int left = bytestream2_get_bytes_left(&bc);
+
+                if (left < 2)
+                    return AVERROR_INVALIDDATA;
+                data = av_packet_new_side_data(pkt, AV_PKT_DATA_LCEVC, left);
+                if (!data)
+                    return AVERROR(ENOMEM);
+
+                bytestream2_get_bufferu(&bc, data, left);
+
+                return 0;
+            }
+            default:
+                break;
+            }
+            break;
+        default:
+            break;
         }
-
-        return 0;
-    }
-    default:
         break;
     }
-
-    side_data = av_packet_new_side_data(pkt, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL,
+    default:
+        side_data = av_packet_new_side_data(pkt, AV_PKT_DATA_MATROSKA_BLOCKADDITIONAL,
                                         size + (size_t)8);
-    if (!side_data)
-        return AVERROR(ENOMEM);
+        if (!side_data)
+            return AVERROR(ENOMEM);
 
-    AV_WB64(side_data, id);
-    memcpy(side_data + 8, data, size);
+        AV_WB64(side_data, id);
+        memcpy(side_data + 8, data, size);
+        break;
+    }
 
     return 0;
 }
@@ -4084,7 +4412,7 @@ static int matroska_parse_frame(MatroskaDemuxContext *matroska,
     pkt->pos = pos;
     pkt->duration = lace_duration;
 
-    res = avpriv_packet_list_put(&matroska->queue, pkt, NULL, 0);
+    res = ff_packet_list_put(&matroska->queue, pkt, NULL, 0);
     if (res < 0) {
         av_packet_unref(pkt);
         return AVERROR(ENOMEM);
@@ -4112,9 +4440,11 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
     AVStream *st;
     int16_t block_time;
     uint32_t lace_size[256];
+    int64_t lace_samples[256];
+    int64_t explicit_duration;
+    int laces_in_samples = 0;
     int n, flags, laces = 0;
     uint64_t num;
-    int trust_default_duration;
 
     av_assert1(buf);
 
@@ -4151,13 +4481,39 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
     if (cluster_time != (uint64_t) -1 &&
         (block_time >= 0 || cluster_time >= -block_time)) {
         uint64_t timecode_cluster_in_track_tb = (double) cluster_time / track->time_scale;
-        timecode = timecode_cluster_in_track_tb + block_time - track->codec_delay_in_track_tb;
+        timecode = timecode_cluster_in_track_tb + block_time;
+        if (track->exact_audio) {
+            int64_t ts = av_rescale_q(timecode, track->tick_tb, st->time_base);
+            // The clock only places the packets after a gap: the others
+            // continue the one before, or, after a seek, sit on the grid
+            // of packets that starts at the earliest one read.
+            if (track->grid_origin == AV_NOPTS_VALUE || ts < track->grid_origin)
+                track->grid_origin = ts;
+            if (track->next_pts != AV_NOPTS_VALUE &&
+                FFABS(ts - track->next_pts) <= track->ts_tolerance) {
+                ts = track->next_pts;
+            } else if (track->grid_step > 0 && !track->grid_varies) {
+                int64_t on_grid = track->grid_origin +
+                    av_rescale_rnd(ts - track->grid_origin, 1,
+                                   track->grid_step, AV_ROUND_NEAR_INF) *
+                    track->grid_step;
+                if (FFABS(on_grid - ts) <= track->ts_tolerance)
+                    ts = on_grid;
+            }
+            timecode = ts;
+        }
+        timecode -= track->codec_delay_in_track_tb;
         if (track->type == MATROSKA_TRACK_TYPE_SUBTITLE &&
             timecode < track->end_timecode)
             is_keyframe = 0;  /* overlapping subtitles are not key frame */
         if (is_keyframe) {
+            // The index of a best-fit track holds block timestamps, as cues
+            // do.
+            int64_t index_ts = timecode;
+            if (track->exact_audio)
+                index_ts += track->codec_delay_in_track_tb;
             ff_reduce_index(matroska->ctx, st->index);
-            av_add_index_entry(st, cluster_pos, timecode, 0, 0,
+            av_add_index_entry(st, cluster_pos, index_ts, 0, 0,
                                AVINDEX_KEYFRAME);
         }
     }
@@ -4167,7 +4523,14 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
         // Compare signed timecodes. Timecode may be negative due to codec delay
         // offset. We don't support timestamps greater than int64_t anyway - see
         // AVPacket's pts.
-        if ((int64_t)timecode < (int64_t)matroska->skip_to_timecode)
+        int64_t block_ts = timecode;
+        // A best-fit index holds block timestamps, and the seek target can
+        // be a rounded cue up to ts_tolerance after the block it names.
+        if (track->exact_audio && timecode != AV_NOPTS_VALUE)
+            block_ts += track->codec_delay_in_track_tb + track->ts_tolerance;
+        if (timecode == AV_NOPTS_VALUE ||
+            av_compare_ts(block_ts, st->time_base,
+                          matroska->skip_to_timecode, matroska->skip_to_tb) < 0)
             return res;
         if (is_keyframe)
             matroska->skip_to_keyframe = 0;
@@ -4184,24 +4547,63 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
         return res;
     }
 
-    trust_default_duration = track->default_duration != 0;
-    if (track->audio.samplerate == 8000 && trust_default_duration) {
-        // If this is needed for more codecs, then add them here
-        if (st->codecpar->codec_id == AV_CODEC_ID_AC3) {
-            if (track->audio.samplerate != st->codecpar->sample_rate || !st->codecpar->frame_size)
-                trust_default_duration = 0;
-        }
+    if (track->exact_audio) {
+        int64_t duration = av_rescale_q(block_duration, track->tick_tb,
+                                        st->time_base);
+        // av_rescale_q() returns INT64_MIN on overflow.
+        block_duration = duration < 0 ? INT64_MAX : duration;
     }
+    explicit_duration = block_duration;
 
-    if (!block_duration && trust_default_duration)
-        block_duration = track->default_duration * laces / matroska->time_scale;
+    if (!block_duration && mkv_trust_default_duration(track, st->codecpar))
+        block_duration = av_rescale_q(track->default_duration * laces,
+                                      (AVRational) { 1, 1000000000 },
+                                      st->time_base);
+
+    if (track->exact_audio) {
+        const uint8_t *lace_data = data;
+        int64_t block_samples = 0;
+
+        for (n = 0; n < laces; n++) {
+            int samples = track->packet_samples;
+            if (!samples && st->codecpar->codec_id == AV_CODEC_ID_OPUS &&
+                !track->needs_decoding)
+                samples = ff_opus_packet_samples(lace_data, lace_size[n]);
+            if (samples <= 0) {
+                block_samples = -1;
+                break;
+            }
+            if ((track->grid_step && samples != track->grid_step) ||
+                (n && samples != lace_samples[0]))
+                track->grid_varies = 1;
+            lace_samples[n] = samples;
+            block_samples  += samples;
+            lace_data      += lace_size[n];
+        }
+        // A BlockDuration other than the packet lengths trims the block.
+        if (block_samples > 0 && explicit_duration &&
+            FFABS(explicit_duration - block_samples) > track->ts_tolerance)
+            block_samples = -1;
+        if (block_samples > 0 && timecode != AV_NOPTS_VALUE) {
+            block_duration   = block_samples;
+            track->next_pts  = timecode + track->codec_delay_in_track_tb +
+                               block_samples;
+            track->grid_step = lace_samples[0];
+        } else {
+            block_samples   = 0;
+            track->next_pts = AV_NOPTS_VALUE;
+        }
+        laces_in_samples = block_samples > 0;
+    }
 
     if (cluster_time != (uint64_t)-1 && (block_time >= 0 || cluster_time >= -block_time))
         track->end_timecode =
             FFMAX(track->end_timecode, timecode + block_duration);
 
     for (n = 0; n < laces; n++) {
-        int64_t lace_duration = block_duration*(n+1) / laces - block_duration*n / laces;
+        int64_t lace_duration = laces_in_samples ? lace_samples[n] :
+                                block_duration*(n+1) / laces -
+                                block_duration*n / laces;
         uint8_t *out_data = data;
         int      out_size = lace_size[n];
 
@@ -4366,6 +4768,7 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
         tracks[i].audio.sub_packet_cnt = 0;
         tracks[i].audio.buf_timecode   = AV_NOPTS_VALUE;
         tracks[i].end_timecode         = 0;
+        tracks[i].next_pts             = AV_NOPTS_VALUE;
     }
 
     /* We seek to a level 1 element, so set the appropriate status. */
@@ -4377,6 +4780,7 @@ static int matroska_read_seek(AVFormatContext *s, int stream_index,
         sti->skip_to_keyframe = 1;
         matroska->skip_to_timecode = sti->index_entries[index].timestamp;
     }
+    matroska->skip_to_tb       = st->time_base;
     matroska->skip_to_keyframe = 1;
     matroska->done             = 0;
     avpriv_update_cur_dts(s, st, sti->index_entries[index].timestamp);
@@ -4409,6 +4813,8 @@ static int matroska_read_close(AVFormatContext *s)
     return 0;
 }
 
+#define OFFSET(x) offsetof(MatroskaDemuxContext, x)
+
 #if CONFIG_WEBM_DASH_MANIFEST_DEMUXER
 typedef struct {
     int64_t start_time_ns;
@@ -4428,6 +4834,7 @@ static CueDesc get_cue_desc(AVFormatContext *s, int64_t ts, int64_t cues_start) 
     AVIndexEntry *const index_entries = sti->index_entries;
     int nb_index_entries = sti->nb_index_entries;
     CueDesc cue_desc;
+    int64_t end_pos;
     int i;
 
     if (ts >= (int64_t)(matroska->duration * matroska->time_scale))
@@ -4441,6 +4848,9 @@ static CueDesc get_cue_desc(AVFormatContext *s, int64_t ts, int64_t cues_start) 
     --i;
     if (index_entries[i].timestamp > matroska->duration)
         return (CueDesc) {-1, -1, -1, -1};
+    end_pos = i != nb_index_entries - 1 ? index_entries[i + 1].pos : cues_start;
+    if (index_entries[i].pos < matroska->segment_start || end_pos < matroska->segment_start)
+        return (CueDesc) {-1, -1, -1, -1};
     cue_desc.start_time_ns = index_entries[i].timestamp * matroska->time_scale;
     cue_desc.start_offset = index_entries[i].pos - matroska->segment_start;
     if (i != nb_index_entries - 1) {
@@ -4453,6 +4863,11 @@ static CueDesc get_cue_desc(AVFormatContext *s, int64_t ts, int64_t cues_start) 
         // Clusters.
         cue_desc.end_offset = cues_start - matroska->segment_start;
     }
+
+    if (cue_desc.end_time_ns < cue_desc.start_time_ns ||
+        cue_desc.end_time_ns - (uint64_t)cue_desc.start_time_ns > INT64_MAX)
+        return (CueDesc) {-1, -1, -1, -1};
+
     return cue_desc;
 }
 
@@ -4644,11 +5059,14 @@ static int64_t webm_dash_manifest_compute_bandwidth(AVFormatContext *s, int64_t 
             bits_per_second = 0.0;
             do {
                 int64_t desc_bytes = desc_end.end_offset - desc_beg.start_offset;
-                int64_t desc_ns = desc_end.end_time_ns - desc_beg.start_time_ns;
                 double desc_sec, calc_bits_per_second, percent, mod_bits_per_second;
                 if (desc_bytes <= 0 || desc_bytes > INT64_MAX/8)
                     return -1;
+                if (desc_end.end_time_ns <= desc_beg.start_time_ns ||
+                    desc_end.end_time_ns - (uint64_t)desc_beg.start_time_ns > INT64_MAX)
+                    return -1;
 
+                int64_t desc_ns = desc_end.end_time_ns - desc_beg.start_time_ns;
                 desc_sec = desc_ns / nano_seconds_per_second;
                 calc_bits_per_second = (desc_bytes * 8) / desc_sec;
 
@@ -4753,8 +5171,8 @@ static int webm_dash_manifest_cues(AVFormatContext *s, int64_t init_range)
     // Store cue point timestamps as a comma separated list
     // for checking subsegment alignment in the muxer.
     av_bprint_init(&bprint, 0, AV_BPRINT_SIZE_UNLIMITED);
-    for (int i = 0; i < sti->nb_index_entries; i++)
-        av_bprintf(&bprint, "%" PRId64",", sti->index_entries[i].timestamp);
+    for (int j = 0; j < sti->nb_index_entries; j++)
+        av_bprintf(&bprint, "%" PRId64",", sti->index_entries[j].timestamp);
     if (!av_bprint_is_complete(&bprint)) {
         av_bprint_finalize(&bprint, NULL);
         return AVERROR(ENOMEM);
@@ -4828,7 +5246,6 @@ static int webm_dash_manifest_read_packet(AVFormatContext *s, AVPacket *pkt)
     return AVERROR_EOF;
 }
 
-#define OFFSET(x) offsetof(MatroskaDemuxContext, x)
 static const AVOption options[] = {
     { "live", "flag indicating that the input is a live file that only has the headers.", OFFSET(is_live), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
     { "bandwidth", "bandwidth of this stream to be specified in the DASH manifest.", OFFSET(bandwidth), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, AV_OPT_FLAG_DECODING_PARAM },
@@ -4854,11 +5271,24 @@ const FFInputFormat ff_webm_dash_manifest_demuxer = {
 };
 #endif
 
+static const AVOption matroska_options[] = {
+    { "best_fit_ts", "fit timestamps to the units of each stream where the clock of the file is coarser", OFFSET(best_fit_ts), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, AV_OPT_FLAG_DECODING_PARAM },
+    { NULL },
+};
+
+static const AVClass matroska_class = {
+    .class_name = "Matroska / WebM demuxer",
+    .item_name  = av_default_item_name,
+    .option     = matroska_options,
+    .version    = LIBAVUTIL_VERSION_INT,
+};
+
 const FFInputFormat ff_matroska_demuxer = {
     .p.name         = "matroska,webm",
     .p.long_name    = NULL_IF_CONFIG_SMALL("Matroska / WebM"),
     .p.extensions   = "mkv,mk3d,mka,mks,webm",
     .p.mime_type    = "audio/webm,audio/x-matroska,video/webm,video/x-matroska",
+    .p.priv_class   = &matroska_class,
     .priv_data_size = sizeof(MatroskaDemuxContext),
     .flags_internal = FF_INFMT_FLAG_INIT_CLEANUP,
     .read_probe     = matroska_probe,

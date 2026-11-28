@@ -54,7 +54,7 @@ typedef struct MPVEncContext {
     int *lambda_table;
     int adaptive_quant;         ///< use adaptive quantization
     int dquant;                 ///< qscale difference to prev qscale
-    int skipdct;                ///< skip dct and code zero residual
+    unsigned skipdct;           ///< bitmask of blocks whose DCT is skipped
 
     int quantizer_noise_shaping;
 
@@ -117,7 +117,7 @@ typedef struct MPVEncContext {
     int (*q_intra_matrix)[64];
     int (*q_chroma_intra_matrix)[64];
     int (*q_inter_matrix)[64];
-    /** identical to the above but for MMX & these are not permutated, second 64 entries are bias*/
+    /** identical to the above but for SSE & these are not permutated, second 64 entries are bias*/
     uint16_t (*q_intra_matrix16)[2][64];
     uint16_t (*q_chroma_intra_matrix16)[2][64];
     uint16_t (*q_inter_matrix16)[2][64];
@@ -208,6 +208,8 @@ typedef struct MPVMainEncContext {
     int picture_in_gop_number;     ///< 0-> first pic in gop, ...
     int input_picture_number;      ///< used to set pic->display_picture_number
     int coded_picture_number;      ///< used to set pic->coded_picture_number
+
+    int seq_end;                   ///< write sequence end code after the last picture
 
     MPVPicture *input_picture[MPVENC_MAX_B_FRAMES + 1]; ///< next pictures in display order
     MPVPicture *reordered_input_picture[MPVENC_MAX_B_FRAMES + 1]; ///< next pictures in coded order

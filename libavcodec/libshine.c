@@ -32,6 +32,12 @@
 
 #define BUFFER_SIZE (4096 * 20)
 
+/**
+ * Delay of the analysis filterbank, polyphase (240) and MDCT (288), as broken
+ * down in LAME's libmp3lame/encoder.h. shine adds no padding of its own.
+ */
+#define SHINE_ENCODER_DELAY 528
+
 typedef struct SHINEContext {
     shine_config_t  config;
     shine_t         shine;
@@ -57,7 +63,8 @@ static av_cold int libshine_encode_init(AVCodecContext *avctx)
     s->shine = shine_initialise(&s->config);
     if (!s->shine)
         return AVERROR(ENOMEM);
-    avctx->frame_size = shine_samples_per_pass(s->shine);
+    avctx->frame_size      = shine_samples_per_pass(s->shine);
+    avctx->initial_padding = SHINE_ENCODER_DELAY + MP3_DECODER_DELAY;
     ff_af_queue_init(avctx, &s->afq);
     return 0;
 }
@@ -66,7 +73,7 @@ static int libshine_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
                                  const AVFrame *frame, int *got_packet_ptr)
 {
     SHINEContext *s = avctx->priv_data;
-    MPADecodeHeader hdr;
+    MPADecodeHeader2 hdr;
     unsigned char *data;
     int written;
     int ret, len;
@@ -92,7 +99,7 @@ static int libshine_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
 
     if (s->buffer_index < 4 || !s->afq.frame_count)
         return 0;
-    if (avpriv_mpegaudio_decode_header(&hdr, AV_RB32(s->buffer))) {
+    if (ff_mpegaudio_decode_header(&hdr, AV_RB32(s->buffer))) {
         av_log(avctx, AV_LOG_ERROR, "free format output not supported\n");
         return -1;
     }
@@ -105,8 +112,9 @@ static int libshine_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
         s->buffer_index -= len;
         memmove(s->buffer, s->buffer + len, s->buffer_index);
 
-        ff_af_queue_remove(&s->afq, avctx->frame_size, &avpkt->pts,
-                           &avpkt->duration);
+        ret = ff_af_queue_remove(&s->afq, avctx->frame_size, avpkt);
+        if (ret < 0)
+            return ret;
 
         *got_packet_ptr = 1;
     }
